@@ -1,8 +1,8 @@
 #!/bin/sh
-# HOME ImmortalWrt main router tool v1.0.0; BusyBox ash / POSIX sh.
+# HOME ImmortalWrt main router tool v1.0.1; BusyBox ash / POSIX sh.
 # 主路由：保留 WAN、防火墙、NAT、DHCP、IPv6；绝不套用企业旁路由配置。
 umask 077
-VERSION=1.0.0
+VERSION=1.0.1
 SB_VERSION=1.14.11
 DEFAULT_IP=192.168.10.1
 TUN_DNS=172.19.0.2
@@ -238,14 +238,86 @@ import_config(){
     say "已保存 $CONFIG"
 }
 dns_real(){ # BusyBox nslookup: omit server line with :53, skip fake v4/v6.
-    result=$(nslookup "$1" "$2" 2>&1) || { printf '%s\n' "$result"; return 1; }
+    result=$(dns_query "$1" "$2" 2>&1) || { printf '%s\n' "$result"; return 1; }
     printf '%s\n' "$result" | sed -n '1,14p'
     printf '%s\n' "$result" | awk '$1=="Address:" && ($2~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) && $2!~/^198\.18\./ {ok=1} END{exit !ok}'
 }
 fake_test(){
-    result=$(nslookup www.google.com "$1" 2>&1) || { printf '%s\n' "$result"; return 1; }
+    result=$(dns_query "${2:-www.google.com}" "$1" 2>&1) || { printf '%s\n' "$result"; return 1; }
     printf '%s\n' "$result" | sed -n '1,14p'
     printf '%s\n' "$result" | grep -Eq 'Address:[[:space:]]+198\.18\.'
+}
+# v1.0.1: OpenWrt procd restart may return before dnsmasq binds its sockets.
+# Check both loopback UDP and TCP 53; functional tests remain decisive.
+dnsmasq_port_ready() {
+    if has netstat && netstat -ln 2>/dev/null | awk '
+        ($4=="127.0.0.1:53" || $4=="0.0.0.0:53") {
+            if ($1~/^tcp/ && $NF=="LISTEN") tcp=1
+            if ($1~/^udp/) udp=1
+        } END {exit !(tcp && udp)}'; then
+        return 0
+    fi
+    [ -r /proc/net/tcp ] && [ -r /proc/net/udp ] || return 1
+    awk '$2=="0100007F:0035" || $2=="00000000:0035" {if ($4=="0A") ok=1} END {exit !ok}' /proc/net/tcp &&
+        awk '$2=="0100007F:0035" || $2=="00000000:0035" {ok=1} END {exit !ok}' /proc/net/udp
+}
+dnsmasq_diagnostics() {
+    warn "DNS 诊断（回滚前）："
+    if has netstat; then netstat -lnp 2>/dev/null | grep -E ':53[[:space:]]' || :; fi
+    if has logread; then logread 2>/dev/null | grep -i dnsmasq | tail -n 30 || :; fi
+}
+restart_dnsmasq_wait() {
+    say "重启 dnsmasq，等待本机 TCP/UDP 53 端口就绪（最多约30秒）..."
+    /etc/init.d/dnsmasq restart || { dnsmasq_diagnostics; return 1; }
+    local attempt=0
+    while [ "$attempt" -lt 15 ]; do
+        sleep 2
+        attempt=$((attempt+1))
+        if dnsmasq_port_ready; then
+            say "本机 DNS 端口已就绪（第 $attempt 次检测）。"
+            return 0
+        fi
+    done
+    warn "等待 DNS 端口超时。"
+    dnsmasq_diagnostics
+    return 1
+}
+dns_query() {
+    # BusyBox timeout exists on most ImmortalWrt builds. Keep compatibility if absent.
+    if has timeout; then timeout 6 nslookup "$@"; else nslookup "$@"; fi
+}
+verify_dns_retry() {
+    local mode="$1" attempt=0 consecutive=0
+    # Two successful rounds in succession; don't mistake an old socket/cache for readiness.
+    while [ "$attempt" -lt 6 ]; do
+        attempt=$((attempt+1))
+        say "DNS 功能验收：第 $attempt/6 轮（需要连续2轮通过）。"
+        if dnsmasq_port_ready && dns_validation_round "$mode"; then
+            consecutive=$((consecutive+1))
+            if [ "$consecutive" -ge 2 ]; then say "DNS 连续两轮验收通过。"; return 0; fi
+        else
+            consecutive=0
+            warn "本轮未通过，等待服务就绪后重试。"
+        fi
+        [ "$attempt" -ge 6 ] || sleep 3
+    done
+    warn "DNS 多轮验收未通过。"
+    dnsmasq_diagnostics
+    return 1
+}
+restore_dns_only() {
+    # For menu 7/8: never restart odhcpd or alter network/firewall.
+    [ -f "$1/dhcp" ] || { fail "备份缺少 dhcp"; return 1; }
+    uci -q revert dhcp || :
+    cp -p "$1/dhcp" /etc/config/dhcp || return 1
+    restart_dnsmasq_wait || return 1
+    say "已恢复原 dhcp 配置，DNS 端口已重新就绪。请按原配置验证解析。"
+}
+dns_validation_round() {
+    dns_real www.baidu.com 127.0.0.1 || return 1
+    if [ "$1" = integrated ]; then
+        fake_test 127.0.0.1 www.google.com && fake_test 127.0.0.1 www.youtube.com || return 1
+    fi
 }
 start_service_menu(){
     [ -x "$SERVICE" ] && [ -s "$CONFIG" ] || { fail "先导入配置"; return 1; }
@@ -298,23 +370,26 @@ set_upstreams(){
     uci -q delete 'dhcp.@dnsmasq[0].use_stale_cache' || :
 }
 integrate_dns(){
-    dns_real www.baidu.com "$TUN_DNS" && fake_test "$TUN_DNS" || { fail "TUN DNS 不可用"; return 1; }
+    dns_real www.baidu.com "$TUN_DNS" && fake_test "$TUN_DNS" www.google.com && fake_test "$TUN_DNS" www.youtube.com || { fail "TUN DNS 不可用"; return 1; }
     clean_uci dhcp || return 1
     say "保留 DHCP 池、IPv6、静态租约、host/domain/address 本地解析、条件转发。替换无域名限定的上游。"
     confirm "切换本机 dnsmasq 到 HOME TUN DNS？" || return 1
     snapshot || return 1
-    if ! (set_upstreams integrated && uci commit dhcp && reload_dns && dns_real www.baidu.com 127.0.0.1 && fake_test 127.0.0.1); then
-       restore_dhcp "$LAST_BACKUP" || warn "自动回滚失败：$LAST_BACKUP/dhcp"
-       fail "DNS 集成失败，已尝试回滚"; return 1
+    if ! (set_upstreams integrated && uci commit dhcp && restart_dnsmasq_wait && verify_dns_retry integrated); then
+       warn "DNS 配置或验收失败，自动恢复刚才备份。"
+       restore_dns_only "$LAST_BACKUP" || warn "自动回滚失败：$LAST_BACKUP/dhcp"
+       return 1
     fi
     say "DNS 已切换。请在 VPN 客户端测试公司 DNS、Outlook、SMB。"
 }
 bootstrap_dns(){
     dns_real www.baidu.com 223.5.5.5 || { fail "直连 DNS 不可用，不切换"; return 1; }
     clean_uci dhcp && confirm "恢复公共直连 DNS（保留本地规则和 DHCP）？" && snapshot || return 1
-    if ! (set_upstreams bootstrap && uci commit dhcp && reload_dns && dns_real www.baidu.com 127.0.0.1); then
-        restore_dhcp "$LAST_BACKUP" || warn "回滚失败：$LAST_BACKUP/dhcp"; return 1
+    if ! (set_upstreams bootstrap && uci commit dhcp && restart_dnsmasq_wait && verify_dns_retry bootstrap); then
+        warn "直连 DNS 恢复验收失败，回滚本次操作。"
+        restore_dns_only "$LAST_BACKUP" || warn "回滚失败：$LAST_BACKUP/dhcp"; return 1
     fi
+    say "直连 DNS 已通过验收。"
 }
 stop_service(){
     if uci -q get 'dhcp.@dnsmasq[0].server' | tr ' ' '\n' | grep -Fxq "$TUN_DNS"; then
@@ -380,7 +455,7 @@ menu(){
  4  安装官方 sing-box 1.14.11
  5  导入 Sub-Store 完整配置 + 创建服务
  6  启动 HOME 服务（暂不启用开机启动）
- 7  集成 dnsmasq / 保留自定义内网 DNS
+ 7  集成 dnsmasq（等待端口；重试验收；失败回滚）
  8  恢复直连 DNS / 安全停止专用服务
  9  健康检查
 10  备份
@@ -401,7 +476,7 @@ MENU
 case "${1:-}" in
   --help|-h) say "用法：sh home-immortalwrt-tool.sh [--help|--version|--dry-run]"; exit 0;;
   --version) say "$VERSION"; exit 0;;
-  --dry-run) say "只读预览 HOME LAN=$DEFAULT_IP/24 DHCP=.100-.199 WAN/NAT/IPv6=保留 TUN DNS=$TUN_DNS sing-box=$SB_VERSION；不修改文件或网络"; exit 0;;
+  --dry-run) say "只读预览 工具 v$VERSION HOME LAN=$DEFAULT_IP/24 DHCP=.100-.199 WAN/NAT/IPv6=保留 TUN DNS=$TUN_DNS sing-box=$SB_VERSION；不修改文件或网络"; exit 0;;
   "") :;; *) exit 2;;
 esac
 require_platform || exit 1

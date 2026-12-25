@@ -1,9 +1,9 @@
 #!/bin/sh
-# DMS ImmortalWrt sing-box gateway utility | v1.0.0
+# DMS ImmortalWrt sing-box gateway utility | v1.0.1
 # 三河企业旁路由专用。无订阅凭据；在获授权的设备上运行。
 # BusyBox ash compatible. No automatic upstream DHCP/firewall takeover.
 umask 077
-VERSION=1.0.0
+VERSION=1.0.1
 SB_VERSION=1.14.11
 AD=10.19.0.8
 GW=10.19.20.1
@@ -61,14 +61,86 @@ current_bin() {
 }
 dns_test() { # domain, server, expected literal
     say "DNS $1 -> $2"
-    ANSWER=$(nslookup "$1" "$2" 2>&1)
+    ANSWER=$(dns_query "$1" "$2" 2>&1)
     printf '%s\n' "$ANSWER" | sed -n '1,12p'
     printf '%s\n' "$ANSWER" | awk -v ip="$3" '$1=="Address:" && $2==ip {found=1} END {exit !found}'
 }
 fake_test() {
-    ANSWER=$(nslookup www.google.com "$1" 2>&1)
+    ANSWER=$(dns_query "${2:-www.google.com}" "$1" 2>&1)
     printf '%s\n' "$ANSWER" | sed -n '1,12p'
     printf '%s\n' "$ANSWER" | grep -E 'Address:[[:space:]]+198\.19\.' >/dev/null
+}
+# v1.0.1: OpenWrt procd restart may return before dnsmasq binds its sockets.
+# Check both loopback UDP and TCP 53; functional tests remain decisive.
+dnsmasq_port_ready() {
+    if has netstat && netstat -ln 2>/dev/null | awk '
+        ($4=="127.0.0.1:53" || $4=="0.0.0.0:53") {
+            if ($1~/^tcp/ && $NF=="LISTEN") tcp=1
+            if ($1~/^udp/) udp=1
+        } END {exit !(tcp && udp)}'; then
+        return 0
+    fi
+    [ -r /proc/net/tcp ] && [ -r /proc/net/udp ] || return 1
+    awk '$2=="0100007F:0035" || $2=="00000000:0035" {if ($4=="0A") ok=1} END {exit !ok}' /proc/net/tcp &&
+        awk '$2=="0100007F:0035" || $2=="00000000:0035" {ok=1} END {exit !ok}' /proc/net/udp
+}
+dnsmasq_diagnostics() {
+    warn "DNS 诊断（回滚前）："
+    if has netstat; then netstat -lnp 2>/dev/null | grep -E ':53[[:space:]]' || :; fi
+    if has logread; then logread 2>/dev/null | grep -i dnsmasq | tail -n 30 || :; fi
+}
+restart_dnsmasq_wait() {
+    say "重启 dnsmasq，等待本机 TCP/UDP 53 端口就绪（最多约30秒）..."
+    /etc/init.d/dnsmasq restart || { dnsmasq_diagnostics; return 1; }
+    local attempt=0
+    while [ "$attempt" -lt 15 ]; do
+        sleep 2
+        attempt=$((attempt+1))
+        if dnsmasq_port_ready; then
+            say "本机 DNS 端口已就绪（第 $attempt 次检测）。"
+            return 0
+        fi
+    done
+    warn "等待 DNS 端口超时。"
+    dnsmasq_diagnostics
+    return 1
+}
+dns_query() {
+    # BusyBox timeout exists on most ImmortalWrt builds. Keep compatibility if absent.
+    if has timeout; then timeout 6 nslookup "$@"; else nslookup "$@"; fi
+}
+verify_dns_retry() {
+    local mode="$1" attempt=0 consecutive=0
+    # Two successful rounds in succession; don't mistake an old socket/cache for readiness.
+    while [ "$attempt" -lt 6 ]; do
+        attempt=$((attempt+1))
+        say "DNS 功能验收：第 $attempt/6 轮（需要连续2轮通过）。"
+        if dnsmasq_port_ready && dns_validation_round "$mode"; then
+            consecutive=$((consecutive+1))
+            if [ "$consecutive" -ge 2 ]; then say "DNS 连续两轮验收通过。"; return 0; fi
+        else
+            consecutive=0
+            warn "本轮未通过，等待服务就绪后重试。"
+        fi
+        [ "$attempt" -ge 6 ] || sleep 3
+    done
+    warn "DNS 多轮验收未通过。"
+    dnsmasq_diagnostics
+    return 1
+}
+restore_dns_only() {
+    # For menu 7/8: never restart odhcpd or alter network/firewall.
+    [ -f "$1/dhcp" ] || { fail "备份缺少 dhcp"; return 1; }
+    uci -q revert dhcp || :
+    cp -p "$1/dhcp" /etc/config/dhcp || return 1
+    restart_dnsmasq_wait || return 1
+    say "已恢复原 dhcp 配置，DNS 端口已重新就绪。请按原配置验证解析。"
+}
+dns_validation_round() {
+    dns_test "$MAIL" 127.0.0.1 "$MAIL_IP" || return 1
+    if [ "$1" = integrated ]; then
+        fake_test 127.0.0.1 www.google.com && fake_test 127.0.0.1 www.youtube.com || return 1
+    fi
 }
 pm_install() {
     if has apk; then apk update && apk add "$@"
@@ -320,19 +392,15 @@ start_service_menu() {
     return 1
 }
 integrate_dns() {
-    say "本步骤不变更 IP、 DHCP 池、sing-box JSON 或防火墙；仅替换 dnsmasq 上游。"
+    say "本步骤不变更 IP、DHCP 池、sing-box JSON 或防火墙；仅替换 dnsmasq 上游。"
     dns_test "$MAIL" "$AD" "$MAIL_IP" || { fail "AD DNS 尚不可用"; return 1; }
-    dns_test "$MAIL" "$TUN_DNS" "$MAIL_IP" && fake_test "$TUN_DNS" || { fail "TUN DNS 尚不可用，不切换默认 DNS"; return 1; }
+    dns_test "$MAIL" "$TUN_DNS" "$MAIL_IP" && fake_test "$TUN_DNS" www.google.com && fake_test "$TUN_DNS" www.youtube.com || { fail "TUN DNS 尚不可用，不切换默认 DNS"; return 1; }
     [ -z "$(uci changes dhcp)" ] || { fail "存在未提交 dhcp 修改，请先处理"; return 1; }
     confirm "将普通域名交给 $TUN_DNS，企业 DNS 保持 $AD 并允许返回企业私网地址？" || return 1
     snapshot || return 1
-    if ! (set_upstreams integrated && uci commit dhcp && /etc/init.d/dnsmasq restart); then
-        restore_dhcp "$LAST_BACKUP" || warn "自动恢复失败，请手工恢复 $LAST_BACKUP/dhcp"
-        fail "DNS 集成失败，已尝试恢复"; return 1
-    fi
-    if ! (dns_test "$MAIL" 127.0.0.1 "$MAIL_IP" && fake_test 127.0.0.1); then
-        warn "本机 DNS 验收不通过，自动恢复刚才备份。"
-        restore_dhcp "$LAST_BACKUP" || warn "自动恢复失败，请手工恢复 $LAST_BACKUP/dhcp"
+    if ! (set_upstreams integrated && uci commit dhcp && restart_dnsmasq_wait && verify_dns_retry integrated); then
+        warn "DNS 配置或验收失败，自动恢复刚才备份。"
+        restore_dns_only "$LAST_BACKUP" || warn "自动恢复失败，请手工恢复 $LAST_BACKUP/dhcp"
         return 1
     fi
     say "dnsmasq 集成通过关键测试。普通互联网 DNS 依赖 sing-box；停止前可用菜单8恢复 AD 上游。"
@@ -343,10 +411,12 @@ bootstrap_dns() {
     [ -z "$(uci changes dhcp)" ] || { fail "存在未提交 dhcp 修改"; return 1; }
     confirm "恢复 bootstrap DNS？普通域名由 AD DNS 转发，是否可解析由企业 DNS 决定。" || return 1
     snapshot || return 1
-    if ! (set_upstreams bootstrap && uci commit dhcp && /etc/init.d/dnsmasq restart && dns_test "$MAIL" 127.0.0.1 "$MAIL_IP"); then
-        restore_dhcp "$LAST_BACKUP" || warn "恢复失败：$LAST_BACKUP/dhcp"
+    if ! (set_upstreams bootstrap && uci commit dhcp && restart_dnsmasq_wait && verify_dns_retry bootstrap); then
+        warn "初始 DNS 恢复验收失败，回滚本次操作。"
+        restore_dns_only "$LAST_BACKUP" || warn "回滚失败：$LAST_BACKUP/dhcp"
         return 1
     fi
+    say "初始 AD DNS 已通过企业域名验收。"
 }
 stop_service_menu() {
     if [ -x "$SERVICE" ] && "$SERVICE" running >/dev/null 2>&1; then
@@ -424,7 +494,7 @@ menu() {
  4  安装 / 更新官方 sing-box 1.14.11（专用二进制）
  5  导入 Sub-Store 完整配置 + 生成专用服务（不启动）
  6  启动专用服务、验证 TUN DNS、选择开机启动
- 7  集成 dnsmasq（自动验证；失败回滚）
+ 7  集成 dnsmasq（等待端口；重试验收；失败回滚）
  8  恢复初始AD DNS / 安全停止专用服务
  9  健康检查（本机 DNS、Mixed、透明代理）
 10  仅备份配置
@@ -455,7 +525,7 @@ MENU
 case "${1:-}" in
     --help|-h) say "用法：sh dms-immortalwrt-tool.sh [--help|--version|--dry-run]"; say "无参数进入菜单。仅针对三河 DMS，不包含订阅凭据。"; exit 0;;
     --version) say "$VERSION"; exit 0;;
-    --dry-run) say "只读演示：DMS $DEFAULT_IP/$MASK gateway=$GW AD=$AD TUN_DNS=$TUN_DNS v$SB_VERSION"; say "不会更改文件、网络、服务或下载任何内容。"; exit 0;;
+    --dry-run) say "只读演示：工具 v$VERSION DMS $DEFAULT_IP/$MASK gateway=$GW AD=$AD TUN_DNS=$TUN_DNS v$SB_VERSION"; say "不会更改文件、网络、服务或下载任何内容。"; exit 0;;
     "") :;;
     *) fail "不支持的参数"; exit 2;;
 esac
