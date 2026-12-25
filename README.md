@@ -128,6 +128,13 @@ curl -fL \
 
 sh /tmp/home-immortalwrt-tool.sh
 ```
+在公司旁路由可以执行：
+```sh
+curl -fL \
+  https://raw.githubusercontent.com/yzxicq/configs/refs/heads/main/scripts/dms-immortalwrt-tool.sh \
+  -o /tmp/dms-immortalwrt-tool.sh
+sh /tmp/dms-immortalwrt-tool.sh
+```
 请先审阅脚本，再以适当权限运行。不建议直接执行未经检查的远程脚本，例如将下载内容直接管道传给 Shell。
 
 ## 文件命名与版本 | Naming & Versioning
