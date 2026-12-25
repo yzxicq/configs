@@ -1107,7 +1107,8 @@
   "experimental": {
     "cache_file": {
       "enabled": true,
-      "path": "/etc/sing-box-home/cache.db",
+      "path": "/etc/sing-box/cache.db",
+      "store_fakeip": true,
       "store_dns": true
     },
     "clash_api": {
